@@ -23,29 +23,46 @@ var contentRenderer string
 //go:embed reference.js
 var referenceRenderer string
 
+//go:embed thread-control.js
+var threadControlRenderer string
+
+type ThreadTarget struct {
+	Kind   string `json:"kind"`
+	Parent string `json:"parent"`
+	Path   string `json:"path,omitempty"`
+	Cursor string `json:"cursor,omitempty"`
+	Label  string `json:"label,omitempty"`
+}
+
 type Spec struct {
-	Readable      bool   `json:"readable,omitempty"`
-	Section       string `json:"section,omitempty"`
-	Find          string `json:"find,omitempty"`
-	Owner         string `json:"owner"`
-	TextOffset    int    `json:"text_offset,omitempty"`
-	ControlOffset int    `json:"control_offset,omitempty"`
-	Operation     string `json:"operation"`
-	URL           string `json:"url,omitempty"`
-	Ref           string `json:"ref,omitempty"`
-	Action        string `json:"action,omitempty"`
-	Text          string `json:"text,omitempty"`
-	Replace       bool   `json:"replace,omitempty"`
-	Turn          string `json:"turn,omitempty"`
-	WaitMS        int64  `json:"wait_ms,omitempty"`
-	ReadMS        int64  `json:"read_ms,omitempty"`
-	MaxText       int    `json:"max_text"`
-	Limit         int    `json:"limit"`
-	Cursor        string `json:"cursor,omitempty"`
-	Selector      string `json:"selector,omitempty"`
+	ThreadTargets []ThreadTarget `json:"thread_targets,omitempty"`
+	Readable      bool           `json:"readable,omitempty"`
+	TextOnly      bool           `json:"text_only,omitempty"`
+	Section       string         `json:"section,omitempty"`
+	Find          string         `json:"find,omitempty"`
+	Owner         string         `json:"owner"`
+	TextOffset    int            `json:"text_offset,omitempty"`
+	ControlOffset int            `json:"control_offset,omitempty"`
+	Operation     string         `json:"operation"`
+	URL           string         `json:"url,omitempty"`
+	Ref           string         `json:"ref,omitempty"`
+	Action        string         `json:"action,omitempty"`
+	Text          string         `json:"text,omitempty"`
+	Replace       bool           `json:"replace,omitempty"`
+	Turn          string         `json:"turn,omitempty"`
+	WaitMS        int64          `json:"wait_ms,omitempty"`
+	ReadMS        int64          `json:"read_ms,omitempty"`
+	MaxText       int            `json:"max_text"`
+	Limit         int            `json:"limit"`
+	Cursor        string         `json:"cursor,omitempty"`
+	Selector      string         `json:"selector,omitempty"`
 }
 
 type Result struct {
+	Headings           []string        `json:"headings,omitempty"`
+	HeadingCount       int             `json:"heading_count,omitempty"`
+	TargetIndex        int             `json:"target_index,omitempty"`
+	TargetRef          string          `json:"target_ref,omitempty"`
 	Focus              json.RawMessage `json:"focus,omitempty"`
 	Generation         string          `json:"generation,omitempty"`
 	ContentHash        string          `json:"content_hash,omitempty"`
@@ -81,12 +98,13 @@ type Result struct {
 // re-encodes them so an upstream JSON \u00xx representation cannot multiply
 // terminal output size for long URLs.
 type Control struct {
-	Ref      string `json:"ref"`
-	Role     string `json:"role"`
-	Name     string `json:"name"`
-	Enabled  bool   `json:"enabled"`
-	HasValue *bool  `json:"has_value,omitempty"`
-	URL      string `json:"url,omitempty"`
+	Ref          string `json:"ref"`
+	Role         string `json:"role"`
+	Name         string `json:"name"`
+	Enabled      bool   `json:"enabled"`
+	HasValue     *bool  `json:"has_value,omitempty"`
+	URL          string `json:"url,omitempty"`
+	URLTruncated bool   `json:"url_truncated,omitempty"`
 }
 
 type Point struct {
@@ -174,7 +192,11 @@ func (s *Session) Eval(ctx context.Context, spec Spec) (Result, error) {
 	if spec.Operation == "reference" {
 		script = referenceRenderer
 	}
-	expression := "(()=>{const repReadContent=(" + contentRenderer + ");return (" + script + ")(" + string(encoded) + ")})()"
+	threadHelper := ""
+	if len(spec.ThreadTargets) != 0 {
+		threadHelper = "const repThreadControl=(" + threadControlRenderer + ");"
+	}
+	expression := "(()=>{" + threadHelper + "const repReadContent=(" + contentRenderer + ");return (" + script + ")(" + string(encoded) + ")})()"
 	err = browserrpc.CDPRoute(ctx, s, s.Tab, route, "Runtime.evaluate", map[string]any{"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": spec.Operation == "do" || spec.Operation == "chat_fill" || spec.Operation == "chat_send"}, &wire)
 	if err != nil {
 		return result, err

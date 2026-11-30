@@ -15,6 +15,12 @@ Commands:
   page [TAB] [URL|/path|p_CURSOR]  Read a page
   browser start [NAME] | stop  Manage the browser
 
+Common workflows (replace sample handles):
+  rep page https://example.com/
+
+Browser sessions:
+  rep browser start chrome  Select a browser.
+
 Task, browser and profile are inferred.
 """)
         self.assertEqual(children, ["page", "browser"])
@@ -31,10 +37,13 @@ Flags:
   -X, --X string  Method
   -H, --H stringArray  Header
   -d, --d string  Body
+
+Context flags (after the verb):
+      --task string  Override the inferred task identity
 """)
         self.assertEqual(children, [])
         self.assertEqual(local, ["X", "H", "d"])
-        self.assertEqual(inherited, [])
+        self.assertEqual(inherited, ["task"])
 
     def test_long_help_fields_are_not_subcommands(self):
         children, local, inherited = parse_help("""Compute statistics.

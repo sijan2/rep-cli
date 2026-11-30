@@ -52,6 +52,13 @@ def reading(runner, fixture):
     require("two  spaces" in text and "Alpha" in text and "42" in text, "article lost code/table evidence")
     section = runner.call("page", page["tab"], "--section", "Method")
     require("Keep source text" in section["untrusted"]["text"], "section read missed its text")
+    section = runner.call("page", "text", page["tab"], "--section", "method")
+    require(section["complete"] and "Keep source text" in section["untrusted"]["text"], "unique heading did not resolve")
+    runner.call("page", page["tab"], fixture.url + "/headings")
+    for heading, code in (("not here", "section_not_found"), ("Method", "section_ambiguous")):
+        miss = runner.call("page", "text", page["tab"], "--section", heading, expected=1)
+        require(miss["error"]["code"] == code and not miss["complete"] and
+                miss["untrusted"]["headings"] == ["Overview", "Method", "Method"], "incorrect section recovery evidence")
     paper = runner.call("page", page["tab"], "/paper")
     paper = follow(runner, paper)[-1]
     links = [control for control in paper["untrusted"]["controls"] if control.get("role") == "link"]
@@ -65,8 +72,41 @@ def reading(runner, fixture):
     require(len(chunks) > 1, "long document did not exercise a continuation")
     whole = "\n".join(chunk["untrusted"].get("text", "") for chunk in chunks)
     require(all("Paragraph " + str(i) + ":" in whole for i in range(90)), "pagination omitted document paragraphs")
+
+    index = runner.call("page", page["tab"], fixture.url + "/source-index")
+    slices = follow(runner, index)
+    sources = [c for part in slices for c in part["untrusted"]["controls"]]
+    require(sorted(c["name"] for c in sources) == ["Source {:02d}".format(i) for i in range(64)],
+            "source controls were dropped or repeated")
+    for part in slices[:-1]:
+        progress = part["meta"]["pagination"]
+        require(progress["remaining_text_bytes"] == 0 and progress["remaining_controls"] > 0,
+                "control-only continuation did not report what remained")
+    prose = runner.call("page", "text", page["tab"])
+    require(prose["complete"] and not prose["untrusted"]["controls"] and not prose.get("next") and
+            prose["meta"]["view"] == "text" and "Paper index" in prose["untrusted"]["text"],
+            "prose read still required control pages")
+    last = next(c for c in sources if c["name"] == "Source 63")
+    require(last.get("url_truncated"), "long URL preview passed as a complete target")
+    runner.call("do", last["ref"])
+    paper = follow(runner, runner.call("page", page["tab"]))[-1]
+    require("Synthetic paper" in paper["untrusted"]["text"], "source ref did not open the paper")
+    require(paper["untrusted"]["url"].endswith("x" * 2200), "source ref followed a clipped URL")
+    snapshot = runner.call("page", "text", page["tab"], fixture.url + "/snapshot")
+    cursor = shlex.split(snapshot["next"])[3]
+    wrong_mode = runner.call("page", cursor, expected=2)
+    require(wrong_mode["error"]["code"] == "invalid_argument", "text cursor accepted in another read mode")
+    pieces = follow(runner, snapshot)
+    require("".join(p["untrusted"]["text"] for p in pieces) == "Original document evidence. " * 1200 and
+            fixture.counts["/long-export"] == 1, "text continuation changed bytes or fetched the export again")
+    runner.call("page", page["tab"], fixture.url + "/article")
+    stale = runner.call("page", "text", cursor, expected=1)
+    require(stale["error"]["code"] in ("page_cursor_expired", "page_snapshot_stale") and fixture.counts["/long-export"] == 1,
+            "expired text snapshot silently restarted the read")
     return {"code_table_preserved": True, "section_read": True, "observed_source_link": True,
-            "long_document_chunks": len(chunks), "complete_paragraphs": 90}
+            "long_document_chunks": len(chunks), "complete_paragraphs": 90,
+            "source_index_pages": len(slices), "source_controls": len(sources), "long_source_link": True,
+            "prose_only_reads": 1, "export_reads": len(pieces), "export_requests": 1, "heading_recovery": True}
 
 
 def network(runner, fixture):

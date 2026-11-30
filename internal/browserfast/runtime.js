@@ -45,7 +45,6 @@ async function repFast(spec) {
   // The CLI disables HTML escaping for these JSON-only results. Go still
   // escapes the two JavaScript line separators, so include those rare bytes.
   const wireBytes = value => new TextEncoder().encode(JSON.stringify(value).replace(/[\u2028\u2029]/g, c => ({'\u2028':'\\u2028','\u2029':'\\u2029'}[c]))).length;
-  const controlOutputBudget = spec.readable ? 2000 : 16384;
   // ---- Page physics shared by every site: which stack rendered it, which
   // requests fed it, and whether it is content, loading, a wall or an error.
   const hasGlobal = key => { try { return globalThis[key] !== undefined; } catch (_) { return false; } };
@@ -245,6 +244,13 @@ async function repFast(spec) {
   };
   try {
     if(spec.url && !sameDocument(location.href,spec.url)) fail('page_changed');
+    if(spec.operation==='thread_target') {
+      const signals=await stateSignals(100);
+      if(signals.kind!=='content') return {status:'unavailable',page_state:signals,url:location.href};
+      const found=repThreadControl(spec.thread_targets,roots,visible,enabled,name);
+      return found ? {status:'ready',target_ref:remember(found.el),target_index:found.index,url:location.href}
+        : {status:'unavailable',code:'no_bound_control',url:location.href};
+    }
     if(spec.operation==='page') {
       let awaitingChatUI=false, physics={};
       if(!spec.cursor) {
@@ -267,6 +273,12 @@ async function repFast(spec) {
         if(!slice || Date.now()-slice.page.at>120000) fail('page_cursor_expired');
         ({page,controlOffset,textOffset}=slice);
         if(!sameDocument(page.url,location.href)) fail('page_snapshot_stale');
+        if(spec.text_only) {
+          if(page.url!==location.href || !page.textOnly) fail('page_snapshot_stale');
+          const current=await stateSignals(0);
+          if(current.kind!==page.pageKind) fail('page_snapshot_stale');
+          physics={page_state:current};
+        }
       } else {
         // Measure before taking the text/control snapshot: hydration during the
         // measurement must not leave us returning an older, empty snapshot.
@@ -274,7 +286,7 @@ async function repFast(spec) {
         const settledLooking=document.readyState==='complete' && (main?.innerText || '').trim().length>0;
         const pageState=await stateSignals(settledLooking ? 0 : 150);
         physics={stack:fingerprint(),data_requests:dataRequests(),page_state:pageState};
-        let all=query('input:not([type=hidden]),textarea,select,button,a[href],summary,[role="button"],[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],[role="option"],[role="checkbox"],[role="radio"],[role="tab"],[role="combobox"],[contenteditable="true"]').filter(visible);
+        let all=spec.text_only ? [] : query('input:not([type=hidden]),textarea,select,button,a[href],summary,[role="button"],[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],[role="option"],[role="checkbox"],[role="radio"],[role="tab"],[role="combobox"],[contenteditable="true"]').filter(visible);
         const overlays=query('[role="dialog"],[role="alertdialog"],[role="menu"]').filter(visible), overlay=overlays.at(-1);
         const composer=chatComposer();
         const inViewport=el=>{const r=el.getBoundingClientRect();return r.bottom>0 && r.right>0 && r.top<innerHeight && r.left<innerWidth;};
@@ -297,14 +309,25 @@ async function repFast(spec) {
           body=matched.map(el=>text(el)).join('\n');
         }
         if (spec.section) {
-          const lines=body.split('\n'); let start=-1, level=0, end=lines.length;
-          for(let i=0;i<lines.length;i++) { const h=lines[i].match(/^(#{1,6}) (.+)$/); if(!h) continue; if(start<0 && h[2]===spec.section) {start=i;level=h[1].length;} else if(start>=0 && h[1].length<=level) {end=i;break;} }
-          if(start<0) fail('section_not_found'); body=lines.slice(start,end).join('\n').trim();
+          const lines=body.split('\n'), headings=[];
+          let fence=0;
+          for(const [i,line] of lines.entries()) {
+            const ticks=line.match(/^\s*(`{3,})/);
+            if(ticks) { if(!fence) fence=ticks[1].length; else if(ticks[1].length>=fence && /^ *`+ *$/.test(line)) fence=0; continue; }
+            const h=!fence && line.match(/^(#{1,6}) (.+)$/);
+            if(h) headings.push({i,level:h[1].length,title:h[2]});
+          }
+          let matches=headings.filter(h=>h.title===spec.section);
+          if(!matches.length) matches=headings.filter(h=>norm(h.title).toLowerCase()===norm(spec.section).toLowerCase());
+          if(matches.length!==1) return {status:'failed',code:matches.length?'section_ambiguous':'section_not_found',url:location.href,
+            headings:headings.slice(0,20).map(h=>clip(h.title,200)),heading_count:headings.length};
+          const first=matches[0], end=headings.find(h=>h.i>first.i && h.level<=first.level);
+          body=lines.slice(first.i,end?.i ?? lines.length).join('\n').trim();
         }
         const contentMeta=documentContent ? {...documentContent} : null;
         if(contentMeta) {delete contentMeta.text; if(!spec.readable && contentMeta.format!=='text') delete contentMeta.headings; delete contentMeta.links;}
         page={url:location.href,title:document.title,at:Date.now(),status:awaitingChatUI || pageState.kind==='loading'?'loading':'ready',body:new TextEncoder().encode(body),
-          content:contentMeta,
+          content:contentMeta,textOnly:!!spec.text_only,pageKind:pageState.kind,
           bindings:all.map(el=>({...binding(el),enabled:enabled(el),...(el.matches('input,textarea,select') && el.type!=='password' ? {has_value:!!el.value} : {})})),
           coverage:{scope:'top_document_and_open_shadow_roots',controls:all.length,offscreen_controls:all.filter(el=>!inViewport(el)).length,iframes:query('iframe').length,
             text_source:documentContent?documentContent.source:overlay?'dialog_or_menu':chatSupported() && composer?'rendered_chat_messages':mains.length===1?'main':'body',omitted_messages:Math.max(0,transcript.length-12),
@@ -317,19 +340,34 @@ async function repFast(spec) {
       }
       textOffset=Math.min(textOffset,page.body.length);
       controlOffset=Math.min(controlOffset,page.bindings.length);
+      const textEnd=limit=>{
+        let end=Math.min(page.body.length,textOffset+limit);
+        while(end>textOffset && (page.body[end]&0xc0)===0x80) end--;
+        return end;
+      };
+      let end=textEnd(spec.max_text);
+      const pageBudget=spec.max_text+2000;
+      let controlOutputBudget=spec.readable ? pageBudget-(end-textOffset) : 16384;
       const selected=page.bindings.slice(controlOffset,controlOffset+spec.limit);
       if(selected.some(bound=>!unchanged(bound) || !visible(bound.el))) fail('page_snapshot_stale');
       const controls=[];let controlBytes=2, controlsLimitedByBytes=false;
       for(const bound of selected) {
         const projected={ref:'e_00000000000000000000000000000000',role:clip(bound.role || (bound.el.tagName==='TR' ? 'row' : 'text'),80),name:clip(bound.name || (spec.find ? text(bound.el) : ''),200),enabled:bound.enabled,
-          ...('has_value' in bound ? {has_value:bound.has_value} : {}),
-          ...(bound.el.tagName==='A' && /^https?:/.test(bound.el.href) ? {url:clip(bound.el.href,2048)} : {})};
+          ...('has_value' in bound ? {has_value:bound.has_value} : {})};
+        if(bound.el.tagName==='A' && /^https?:/.test(bound.el.href)) {
+          projected.url=clip(bound.el.href,2048);
+          if(projected.url!==bound.el.href) projected.url_truncated=true;
+        }
         const bytes=wireBytes(projected), separator=controls.length ? 1 : 0;
+        // A single bounded control must fit, or every durable cursor can point
+        // back at that same link. Borrow from prose before cutting either slice.
+        if(spec.readable && !controls.length && controlBytes+bytes>controlOutputBudget) {
+          end=textEnd(Math.max(0,pageBudget-controlBytes-bytes));
+          controlOutputBudget=Math.max(controlBytes+bytes,pageBudget-(end-textOffset));
+        }
         if(controlBytes+separator+bytes>controlOutputBudget) {controlsLimitedByBytes=true;break;}
         projected.ref=remember(bound.el);controls.push(projected);controlBytes+=separator+bytes;
       }
-      let end=Math.min(page.body.length,textOffset+spec.max_text);
-      while(end>textOffset && (page.body[end]&0xc0)===0x80) end--;
       const remainingControls=Math.max(0,page.bindings.length-controlOffset-controls.length), remainingText=page.body.length-end;
       let nextCursor;
       if((remainingControls || remainingText) && page.status!=='loading') {
@@ -356,6 +394,7 @@ async function repFast(spec) {
     }
     if(spec.operation==='do') {
       const el=resolve(spec.ref);
+      if(spec.thread_targets && repThreadControl(spec.thread_targets,roots,visible,enabled,name)?.el!==el) fail('control_changed');
       if(spec.action==='fill') {
         if(owner.refs.get(spec.ref).value!==null && owner.refs.get(spec.ref).value!==el.value) fail('draft_changed');
         let changed=false;

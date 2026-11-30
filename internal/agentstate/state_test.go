@@ -114,6 +114,9 @@ func TestDerivedSiblingBareWriteAndExplicitOwnerMismatchFailClosed(t *testing.T)
 	}
 	_, _, err = store.Reserve(tab.Browser, tab.Owner, "agent-same", "", false, true, time.Minute)
 	requireCode(t, err, "ambiguous_target")
+	if p := err.(*Error); len(p.Candidates) != 1 || p.Candidates[0] != tab.Handle {
+		t.Fatalf("missing explicit recovery target: %+v", p)
+	}
 	owner, err := store.Owner(tab.Handle)
 	if err != nil || owner != tab.Owner {
 		t.Fatalf("child handle identity: %s %v", owner, err)

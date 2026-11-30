@@ -20,6 +20,29 @@ rep records saved.html --url https://www.reddit.com/r/programming/comments/ID/ti
 
 Supported decoders: Reddit server-rendered threads and more-comments fragments, X TweetDetail pages. `--site` pins a decoder when detection is ambiguous. `--max` bounds the inline record preview (default 50, 200 bytes of text each); every record is in the artifact.
 
+## Read past the first page
+
+Use `rep records follow URL` for a whole-thread attempt in one owned tab, or
+`rep records follow t3` to resume a kept records tab. Plain `rep records`
+remains passive. Both read network evidence; follow uses the same guarded
+click and key paths as `rep do` to let the site's own client load more.
+
+On Reddit, follow matches a reply loader's parent, path and hidden cursor to
+the decoded frontier before clicking its visible reply button or revealing a
+lazy top-level loader. On X, it can advance the bottom of the conversation from
+a rendered tweet permalink or click a reply expander associated with its tweet.
+It never follows unrelated links, guesses cursors or submits a reply. Controls
+it cannot identify (including separate-thread links and spam prompts) stay pending.
+
+Each step waits for a matching request and verified response bytes from the same
+document. `meta.follow` counts attempted and verified advances. Check `complete`,
+`meta.coverage` and `meta.stop`: a missing control, unresolved input, takeover,
+rate limit, or exhausted budget is not end-of-thread. Follow also requires the
+reported count to be reached when known. `--max` limits only inline rows; the
+private artifact retains the full result. `--timeout` defaults to one minute.
+Use `--keep-tab` to inspect a partial read. An unconfirmed input is checkpointed
+on the tab; another follow will not repeat it without matching ledger evidence.
+
 ## Result
 
 One JSON object. `status` is `complete` only when every modeled continuation is resolved, no resolved continuation fell short of its count hint, the field contracts hold (null-rate ceilings: id 0%, parent 1%, author and time 5%, text 10%), unknown item types stay at 10% or less, and records reach 90% of the expected count. Anything less is `partial` with `meta.coverage.code` naming the first failed check: `frontier_pending`, `resolved_short`, `drift_fields`, `drift_unknown`, `server_gap`, `gated`, `challenge` or `auth`.

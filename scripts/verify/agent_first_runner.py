@@ -112,6 +112,15 @@ def interaction(runner, origin):
     assert "Saved: synthetic query" in result["untrusted"]["text"]
     checked = runner.call("eval", "document.querySelector('[role=status]').textContent", tab)
     assert checked["untrusted"]["value"] == "Saved: synthetic query"
+    destination = runner.directory / "failed-eval.json"
+    for count, ending in enumerate(("throw new Error('fixture exception')",
+                                    "return Promise.reject(new Error('fixture rejection'))"), start=1):
+        failed = runner.call("eval", "(()=>{const d=document.body.dataset; d.attempts=Number(d.attempts||0)+1; "
+                             + ending + "})()", tab, "--out", str(destination), expected=1)
+        assert failed["error"]["code"] == "evaluation_exception" and failed["error"]["retry"] == "do-not-retry"
+        assert not failed["complete"] and not destination.exists()
+        checked = runner.call("eval", "({attempts:Number(document.body.dataset.attempts)})", tab)
+        assert checked["untrusted"]["value"] == {"attempts": count}
     plan = runner.directory / "plan.json"
     plan.write_text(json.dumps({"version": 1, "url": origin + "/form", "steps": [
         {"id": "fill", "action": "fill", "target": {"role": "textbox", "name": "Query"}, "value": "planned query", "replace": True},
@@ -124,7 +133,8 @@ def interaction(runner, origin):
     assert allowed["complete"]
     denied = runner.call("cdp", "Network.getAllCookies", tab, expected=1)
     assert denied["error"]["code"] == "cdp_forbidden"
-    return {"fill_submit_delta": True, "plan": True, "eval": True, "guarded_cdp": True}
+    return {"fill_submit_delta": True, "plan": True, "eval": True,
+            "eval_exception_no_retry_or_export": True, "guarded_cdp": True}
 
 
 def lab(runner, origin):

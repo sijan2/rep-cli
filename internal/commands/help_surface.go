@@ -16,7 +16,7 @@ func configureCommandGroups() {
 	for group, names := range map[string][]string{
 		"browser": {"page", "do", "eval", "shot", "reference", "tabs", "close", "browser", "cdp"},
 		"traffic": {"net", "body", "export", "records", "fetch", "replay", "download", "cookies"},
-		"help":    {"scope", "doctor", "help"},
+		"help":    {"scope", "doctor", "guide", "help"},
 	} {
 		for _, name := range names {
 			groups[name] = group

@@ -21,25 +21,29 @@ def parse_help(help_text):
     commands, local, inherited = [], [], []
     mode = None
     in_usage = False
+    cobra_groups = False
     for line in help_text.splitlines():
         if line == "Usage:":
             in_usage = True
-            mode = None
+            mode = "usage"
             continue
         if not in_usage:
+            continue
+        if mode == "usage" and line.startswith("  "):
+            cobra_groups |= "[command]" in line
             continue
         if line == "Flags:":
             mode = "local"
             continue
-        if line == "Global Flags:":
+        if line in ("Global Flags:", "Context flags (after the verb):"):
             mode = "inherited"
             continue
-        if line.startswith('Use "') or line in ("Aliases:", "Examples:"):
-            mode = None
-            continue
-        # Cobra also emits application-defined command group titles here.
-        if re.fullmatch(r"[A-Za-z][A-Za-z /-]*:", line):
-            mode = "commands"
+        if not line.startswith("  "):
+            # Compact help uses explicit command blocks. Only legacy Cobra
+            # group listings have a [command] usage line and custom headings.
+            is_group = (cobra_groups and line not in ("Aliases:", "Examples:")
+                        and re.fullmatch(r"[A-Za-z][A-Za-z /-]*:", line))
+            mode = "commands" if line in ("Commands:", "Available Commands:") or is_group else None
             continue
         if mode == "commands":
             match = re.match(r"^  ([a-z][a-z0-9-]*)\s+\S", line)

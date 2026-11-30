@@ -5,6 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -33,6 +36,7 @@ type recordsOptions struct {
 	Max     int
 	Timeout time.Duration
 	KeepTab bool
+	Follow  bool
 	Site    string
 	URL     string
 }
@@ -43,13 +47,15 @@ type recordsInput struct {
 	source      records.Source
 	requestBody string
 	requestURL  string
+	requestType string
 }
 
 func newCoreRecordsCommand() *cobra.Command {
 	options := recordsOptions{}
 	command := &cobra.Command{Use: "records TARGET...", Short: "Decode thread records from a page, capture or file", Args: cobra.MinimumNArgs(1), Long: `TARGET: a thread URL, an owned tab, an s_ capture, h_ requests in merge order,
-or saved response files. Only responses the page's own client loaded are decoded;
-pending continuations are listed, never fetched. Zero model requests.`}
+or saved response files. This read lists pending continuations without input.
+Use records follow URL|TAB to operate supported reply controls and merge the
+responses the page itself loads. Neither mode authors continuation requests.`}
 	command.Example = `  rep records t1
   rep records s_CAPTURE --max 100
   rep records ./response.json --site reddit --url https://www.reddit.com/r/example/comments/abc/title/`
@@ -64,7 +70,7 @@ pending continuations are listed, never fetched. Zero model requests.`}
 		}
 		return nil
 	}
-	command.AddCommand(newCoreRecordsControlsCommand())
+	command.AddCommand(newCoreRecordsControlsCommand(), newCoreRecordsFollowCommand())
 	return command
 }
 
@@ -233,38 +239,32 @@ func recordsCapturedInput(request *store.Request) (recordsInput, error) {
 	if err != nil || evidence.State != "complete" {
 		return recordsInput{}, fmt.Errorf("body is not verified complete")
 	}
-	return recordsInput{body: body, url: request.URL, mime: mime, source: records.Source{RequestID: request.ID, SHA256: evidence.SHA256}, requestBody: request.Body, requestURL: request.URL}, nil
+	return recordsInput{body: body, url: request.URL, mime: mime, source: records.Source{RequestID: request.ID, SHA256: evidence.SHA256}, requestBody: request.Body, requestURL: request.URL, requestType: store.HeaderFirst(request.Headers, "Content-Type")}, nil
 }
 
 func recordsDecodeAll(inputs []recordsInput, site, focal string) (*records.Thread, error) {
+	return recordsDecodeInputs(inputs, site, focal, false)
+}
+
+func recordsDecodeInputs(inputs []recordsInput, site, focal string, boundOnly bool) (*records.Thread, error) {
 	var thread *records.Thread
 	for _, input := range inputs {
-		detected, op := records.Detect(input.url, input.mime, input.body)
-		selected := site
-		if selected == "auto" {
-			selected = detected
+		var from *records.Continuation
+		if thread != nil {
+			from = recordsResponseContinuation(thread, input)
+			if boundOnly && from == nil {
+				continue
+			}
 		}
-		if selected == "" || (thread != nil && thread.Site != selected) || (detected != "" && detected != selected) {
-			return nil, agentstate.Failure("unsupported_site", "input is not a supported thread response for this site", coreNext("records", "--help"))
-		}
-		if input.source.SHA256 == "" {
-			digest := sha256.Sum256(input.body)
-			input.source.SHA256 = hex.EncodeToString(digest[:])
-		}
-		input.source.Op = op
-		var page records.Page
-		var err error
-		switch selected {
-		case "reddit":
-			page, err = records.DecodeReddit(input.body, input.source)
-		case "x":
-			page, err = records.DecodeXTweetDetail(input.body, input.source, focal)
-		}
+		page, err := recordsDecodePage(input, site, focal)
 		if err != nil {
-			return nil, agentstate.Failure("decode_failed", "a response is malformed or incomplete", coreNext("records", "--help"))
+			return nil, err
 		}
-		if page.Thread == nil && len(page.Records) == 0 && len(page.Continuations) == 0 && page.Class == "ok" {
-			return nil, agentstate.Failure("unsupported_site", "input contains no supported thread data", coreNext("records", "--help"))
+		if thread == nil && page.Thread == nil && len(page.Records) == 0 && len(page.Continuations) == 0 && page.Class == "ok" {
+			return nil, agentstate.Failure("unsupported_site", "a terminal marker alone is not a thread", coreNext("records", "--help"))
+		}
+		if thread != nil && thread.Site != page.Site {
+			return nil, agentstate.Failure("unsupported_site", "input is not a supported thread response for this site", coreNext("records", "--help"))
 		}
 		if thread == nil {
 			thread = records.NewThread(page)
@@ -276,9 +276,39 @@ func recordsDecodeAll(inputs []recordsInput, site, focal string) (*records.Threa
 		if page.Thread != nil && thread.Thread != nil && page.Thread.ID != thread.Thread.ID {
 			return nil, agentstate.Failure("thread_mismatch", "a response belongs to another thread", coreNext("records", "--help"))
 		}
-		thread.Merge(page, recordsResponseContinuation(thread, input))
+		thread.Merge(page, from)
 	}
 	return thread, nil
+}
+
+func recordsDecodePage(input recordsInput, site, focal string) (records.Page, error) {
+	detected, op := records.Detect(input.url, input.mime, input.body)
+	if site == "auto" {
+		site = detected
+	}
+	var page records.Page
+	if site == "" || (detected != "" && detected != site) {
+		return page, agentstate.Failure("unsupported_site", "input is not a supported thread response for this site", coreNext("records", "--help"))
+	}
+	if input.source.SHA256 == "" {
+		digest := sha256.Sum256(input.body)
+		input.source.SHA256 = hex.EncodeToString(digest[:])
+	}
+	input.source.Op = op
+	var err error
+	switch site {
+	case "reddit":
+		page, err = records.DecodeReddit(input.body, input.source)
+	case "x":
+		page, err = records.DecodeXTweetDetail(input.body, input.source, focal)
+	}
+	if err != nil {
+		return page, agentstate.Failure("decode_failed", "a response is malformed or incomplete", coreNext("records", "--help"))
+	}
+	if page.Thread == nil && len(page.Records) == 0 && len(page.Continuations) == 0 && page.Class == "ok" && !page.Terminal {
+		return page, agentstate.Failure("unsupported_site", "input contains no supported thread data", coreNext("records", "--help"))
+	}
+	return page, nil
 }
 
 // A response resolves a frontier item only when its own request names that
@@ -295,29 +325,64 @@ func recordsResponseContinuation(t *records.Thread, input recordsInput) *records
 	var key records.ContinuationKey
 	switch t.Site {
 	case "reddit":
-		form, err := url.ParseQuery(input.requestBody)
-		if err != nil || form.Get("cursor") == "" {
+		cursor := recordsPostedCursor(input)
+		if cursor == "" {
 			return nil
 		}
-		key = records.ContinuationKey{Path: u.Path, Cursor: form.Get("cursor")}
+		key = records.ContinuationKey{Path: u.Path, Cursor: cursor}
 	case "x":
 		var variables struct {
 			Cursor string `json:"cursor"`
+			Focal  string `json:"focalTweetId"`
 		}
-		if json.Unmarshal([]byte(u.Query().Get("variables")), &variables) != nil || variables.Cursor == "" {
+		if !strings.HasSuffix(u.Path, "/TweetDetail") || json.Unmarshal([]byte(u.Query().Get("variables")), &variables) != nil || variables.Cursor == "" ||
+			(t.Thread != nil && variables.Focal != "" && variables.Focal != t.Thread.ID) {
 			return nil
 		}
 		key = records.ContinuationKey{Path: "TweetDetail", Cursor: variables.Cursor}
 	default:
 		return nil
 	}
+	var match *records.Continuation
 	for i := range t.Continuations {
 		c := &t.Continuations[i]
 		if c.Key == key && (c.State == "pending" || c.State == "requested") {
-			return c
+			if match != nil {
+				return nil
+			}
+			match = c
 		}
 	}
-	return nil
+	return match
+}
+
+func recordsPostedCursor(input recordsInput) string {
+	typ, params, _ := mime.ParseMediaType(input.requestType)
+	if typ != "multipart/form-data" {
+		form, err := url.ParseQuery(input.requestBody)
+		if err == nil && len(form["cursor"]) == 1 {
+			return form.Get("cursor")
+		}
+		return ""
+	}
+	reader := multipart.NewReader(strings.NewReader(input.requestBody), params["boundary"])
+	cursor := ""
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			return cursor
+		}
+		if err != nil {
+			return ""
+		}
+		if part.FormName() == "cursor" {
+			value, err := io.ReadAll(io.LimitReader(part, 4097))
+			if err != nil || cursor != "" || part.FileName() != "" || len(value) == 0 || len(value) > 4096 {
+				return ""
+			}
+			cursor = string(value)
+		}
+	}
 }
 
 type recordsInline struct {
@@ -372,6 +437,12 @@ func recordsInlineRecord(r records.Record, truncated *bool) recordsInline {
 // summary. Coverage is never truncated; records and frontier previews shrink.
 func emitRecords(command *cobra.Command, result coreResult, thread *records.Thread, meta map[string]any, maximum int, started time.Time) error {
 	coverage := records.Check(thread, records.DefaultContracts())
+	if meta["follow"] != nil && coverage.Status == "complete" && coverage.Records < coverage.Expected {
+		coverage.Status, coverage.Code, coverage.GapReason = "partial", "server_gap", "expected_count_not_reached"
+	}
+	if stop, _ := meta["stop"].(string); stop != "" && coverage.Status == "complete" {
+		coverage.Status, coverage.Code, coverage.GapReason = "partial", stop, stop
+	}
 	ordered := thread.Ordered()
 	artifact, err := writeRecordsArtifact(thread, ordered, coverage, meta)
 	if err != nil {

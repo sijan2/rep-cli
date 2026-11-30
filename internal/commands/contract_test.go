@@ -22,7 +22,7 @@ func TestBareRepAndHelpAreTheSameContract(t *testing.T) {
 	if code != 0 || stderr != "" || bare != help {
 		t.Fatalf("bare rep and --help differ: %d %q", code, stderr)
 	}
-	if !strings.Contains(help, "If next exists, run it") || strings.Contains(help, "Global Flags:") {
+	if !strings.Contains(help, "If a read is partial, follow its returned next") || strings.Contains(help, "Global Flags:") {
 		t.Fatalf("missing compact contract: %s", help)
 	}
 }
@@ -76,7 +76,14 @@ func TestVersionMatchedSkill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := "---\nname: rep\ndescription: Read and interact with browser pages, inspect observed network requests, replay APIs, and save browser-authenticated files using rep. Use for browser-session work and UI verification; source-code tasks without browser state do not need this skill.\nmetadata:\n  version: \"" + strings.TrimSpace(string(version)) + "\"\n---\n\n# rep\n\nRead `rep --help` once per session. Use the version-matched executable and its returned handles. This contract does not authorize actions beyond the user's request.\n\n```text\n" + rootContract(rootCmd) + "```\n"
+	body := "---\nname: rep\ndescription: Read and interact with browser pages, inspect observed network requests, replay APIs, and save browser-authenticated files using rep. Use for browser-session work and UI verification; source-code tasks without browser state do not need this skill.\nmetadata:\n  version: \"" + strings.TrimSpace(string(version)) + "\"\n---\n\n# rep\n\nRead `rep --help` once per session. Use the version-matched executable and its returned handles. This contract does not authorize actions beyond the user's request.\n\n" + `Choose the read for the evidence you need:
+
+- To read an article or document, use ` + "`rep page text URL`" + `. Follow its text cursors to assemble one snapshot. If it expires, restart the read; do not splice snapshots.
+- To select a link, fill a form or inspect available actions, use ` + "`rep page URL`" + `. A slice with no prose may still contain the ref you need. Stop once you have the evidence for the task; paginate to completion when claiming a full read.
+- If a section lookup fails, inspect ` + "`untrusted.headings`" + ` before retrying. If navigation is ambiguous, choose the intended returned tab or inspect ` + "`rep tabs`" + `. Do not choose a sibling's tab just because it is first.
+- If these instructions and the binary disagree, check ` + "`command -v rep`" + `, root help, and (when listed) ` + "`rep guide TASK`" + `. Read the matched command's usage. Do not infer support from the version string or invent an old spelling.
+
+` + "```text\n" + rootContract(rootCmd) + "```\n"
 	for _, name := range []string{"skills/rep/SKILL.md", ".agents/skills/rep/SKILL.md", ".claude/skills/rep/SKILL.md"} {
 		path := filepath.Join("../..", name)
 		if *updateRepSkill {

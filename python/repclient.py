@@ -20,11 +20,13 @@ from pathlib import Path
 
 
 class RepError(RuntimeError):
-    def __init__(self, code, message, *, next_command=None, returncode=1):
+    def __init__(self, code, message, *, next_command=None, returncode=1, retry=None, candidates=()):
         super().__init__("rep {}: {}".format(code, message))
         self.code = code
         self.next = next_command
         self.returncode = returncode
+        self.retry = retry
+        self.candidates = tuple(candidates or ())
 
 
 class Client:
@@ -68,7 +70,7 @@ class Client:
             raise RepError("binary_missing", "rep is not on PATH") from error
         except subprocess.TimeoutExpired as error:
             # Never retry: a mutation may already have reached the browser.
-            raise RepError("outcome_unknown", "command timed out; verify before retrying") from error
+            raise RepError("outcome_unknown", "command timed out; verify before retrying", retry="do-not-retry") from error
         try:
             value = json.loads(done.stdout)
         except (ValueError, TypeError) as error:
@@ -79,7 +81,8 @@ class Client:
             if not isinstance(problem, dict):
                 raise RepError("command_failed", "malformed error result", returncode=done.returncode or 1)
             raise RepError(problem.get("code", "command_failed"), problem.get("message", "command failed"),
-                           next_command=problem.get("next"), returncode=done.returncode or 1)
+                           next_command=problem.get("next"), returncode=done.returncode or 1,
+                           retry=problem.get("retry"), candidates=problem.get("candidates"))
         if done.returncode:
             raise RepError("command_failed", "command exited without an error object", returncode=done.returncode)
         if not isinstance(value, (dict, list)):

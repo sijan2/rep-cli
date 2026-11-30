@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"os/signal"
@@ -53,8 +54,7 @@ func recordsDecoderFor(policy *sitepolicy.Policy) string {
 	return ""
 }
 
-// coreRecordsLive reads a thread from a tab rep owns. The ledger observes what
-// the page's own client loads; rep navigates once and sends no other input.
+// The passive and explicit follow journeys share the same tab and response ledger.
 func coreRecordsLive(command *cobra.Command, target, kind string, options recordsOptions, started time.Time) error {
 	store, err := coreStore()
 	if err != nil {
@@ -104,12 +104,28 @@ func coreRecordsLive(command *cobra.Command, target, kind string, options record
 	// Ctrl-C ends the read; cleanup below runs on its own fresh context.
 	ctx, stop := signal.NotifyContext(base, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	deadline := time.Now().Add(options.Timeout)
+	if options.Follow {
+		var done context.CancelFunc
+		ctx, done = context.WithDeadline(ctx, deadline)
+		defer done()
+	}
 	connect := time.Now()
 	client, browser, err := resolveCoreBrowser(ctx, store, addressed)
 	if err != nil {
 		return err
 	}
 	phase("connect", connect)
+	if options.Follow {
+		lock, err := gov.TryLock(browser.Profile, site)
+		if errors.Is(err, governor.ErrSiteBusy) {
+			return agentstate.Failure("site_busy", "another thread reader is advancing this site in the same profile", coreNext("scope"))
+		}
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
+	}
 	var tab *agentstate.Tab
 	lease := ""
 	if kind == "url" {
@@ -137,18 +153,31 @@ func coreRecordsLive(command *cobra.Command, target, kind string, options record
 	session := &browserfast.Session{Browser: client, Tab: tab.ChromeID, Owner: owner}
 	var book *ledger.Client
 	closeTab := kind == "url" && !options.KeepTab
+	takenOver := false
 	leased := false
 	defer func() {
 		cleanup, done := context.WithTimeout(context.Background(), 5*time.Second)
 		defer done()
-		if closeTab {
+		closeURL := ""
+		if options.Follow && closeTab && book != nil {
+			last, err := book.Read(cleanup, 0, ledger.Match{AdmittedOnly: true}, 0)
+			p, now, ok := sitepolicy.Match(last.Tab.URL)
+			takenOver = err != nil || last.Tab.Active || !ok || p.ID != policy.ID || !maps.Equal(inputs, now)
+			closeURL = last.Tab.URL
+		}
+		if takenOver && book != nil {
+			// Disarm the ledger's idle tab reaper without closing a taken-over tab.
+			if book.Close(cleanup) == nil {
+				_ = store.Change(tab.Handle, lease, func(t *agentstate.Tab) error { t.Ledger = ""; return nil })
+			}
+		} else if closeTab {
+			closed := leased && session.CloseTab(cleanup, closeURL) == nil
 			if book != nil {
 				_ = book.Close(cleanup)
 			}
-			if leased {
-				_ = session.CloseTab(cleanup, "")
+			if closed {
+				_ = store.Change(tab.Handle, lease, func(t *agentstate.Tab) error { t.Closed, t.Ledger = true, ""; return nil })
 			}
-			_ = store.Change(tab.Handle, lease, func(t *agentstate.Tab) error { t.Closed, t.Ledger = true, ""; return nil })
 		}
 		_ = session.Close()
 	}()
@@ -189,7 +218,9 @@ func coreRecordsLive(command *cobra.Command, target, kind string, options record
 		phase("commit", navigate)
 	}
 	primary := time.Now()
-	deadline := time.Now().Add(options.Timeout)
+	if !options.Follow {
+		deadline = time.Now().Add(options.Timeout)
+	}
 	// The read cursor is a change cursor: an entry reappears with a higher
 	// revision when its body completes, so the latest revision wins.
 	latest := map[uint64]ledger.Entry{}
@@ -206,8 +237,19 @@ func coreRecordsLive(command *cobra.Command, target, kind string, options record
 			}
 			wait = remaining
 		}
-		batch, err = book.Read(ctx, since, ledger.Match{AdmittedOnly: true, Phase: "end"}, wait)
+		match := ledger.Match{AdmittedOnly: true, Phase: "end"}
+		if options.Follow {
+			match.Phase = "any"
+			if wait > time.Second {
+				wait = time.Second
+			}
+		}
+		batch, err = book.Read(ctx, since, match, wait)
 		if err != nil {
+			if !time.Now().Before(deadline) {
+				stopCode = "primary_timeout"
+				break
+			}
 			if ctx.Err() != nil {
 				stopCode = "interrupted"
 				break
@@ -217,6 +259,10 @@ func coreRecordsLive(command *cobra.Command, target, kind string, options record
 		since = batch.NextSeq
 		if batch.State != "open" {
 			stopCode = "ledger_lost"
+			break
+		}
+		if options.Follow && batch.Tab.Active {
+			takenOver, closeTab, stopCode = true, false, "user_took_over"
 			break
 		}
 		for _, nav := range batch.Navs {
@@ -250,7 +296,11 @@ func coreRecordsLive(command *cobra.Command, target, kind string, options record
 		if code == "" {
 			code = "primary_timeout"
 		}
-		return &agentstate.Error{Code: code, Message: "the page did not deliver its thread response", Next: coreNext("page", tab.Handle), Retry: "needs-agent"}
+		next := coreNext("page", tab.Handle)
+		if closeTab || takenOver {
+			next = coreNext("tabs")
+		}
+		return &agentstate.Error{Code: code, Message: "the page did not deliver its thread response", Next: next, Retry: "needs-agent"}
 	}
 	// Fragments the page's client already loaded resolve the continuations
 	// their own requests named; nothing is requested on their behalf. The
@@ -269,6 +319,9 @@ func coreRecordsLive(command *cobra.Command, target, kind string, options record
 		if _, admitted := policy.Admit(entry.Method, entry.URL, entry.Type); !admitted {
 			continue
 		}
+		if options.Follow && (entry.LoaderID != primaryEntry.LoaderID || entry.FrameID != primaryEntry.FrameID || entry.Response.Status < 200 || entry.Response.Status >= 300) {
+			continue
+		}
 		body, sha, err := book.Body(ctx, seq)
 		if err != nil {
 			continue
@@ -279,21 +332,52 @@ func coreRecordsLive(command *cobra.Command, target, kind string, options record
 		}
 		in = append(in, recordsLedgerInput(entry, body, sha))
 	}
-	thread, err := recordsDecodeAll(in, options.Site, recordsFocal(rawURL))
+	thread, err := recordsDecodeInputs(in, options.Site, recordsFocal(rawURL), options.Follow)
 	if err != nil {
 		return err
 	}
 	phase("decode", decode)
 	rate := governor.ParseRate(primaryEntry.HTTPHeader(), time.Now())
 	meta := map[string]any{"source": kind, "tab": tab.Handle, "policy": policy.ID + "@" + policy.Version, "inputs": inputs, "timing_ms": timing,
-		"ledger": map[string]any{"id": book.ID, "entries": batch.Stats.Entries, "bodies": batch.Stats.Bodies, "body_bytes": batch.Stats.BodyBytes, "skipped": batch.Stats.SkippedByReason},
-		"rate":   map[string]any{"site": site, "headers_present": rate.HeadersPresent, "family": rate.Family, "remaining": rate.Remaining, "reset_at": rate.ResetAt}}
+		"rate": map[string]any{"site": site, "headers_present": rate.HeadersPresent, "family": rate.Family, "remaining": rate.Remaining, "reset_at": rate.ResetAt}}
+	if options.Follow {
+		f := threadFollower{session: session, book: book, gov: gov, policy: policy, site: site, inputs: inputs,
+			thread: thread, doc: *primaryEntry, batch: batch, since: since, pending: tab.FollowPending,
+			mark: func(key string) error {
+				if err := store.Change(tab.Handle, lease, func(t *agentstate.Tab) error { t.FollowPending = key; return nil }); err != nil {
+					return err
+				}
+				outcome := "requested"
+				if key == "" {
+					outcome = "verified"
+				}
+				return store.Journal(owner, tab.Handle, "records follow", outcome)
+			}}
+		if guard := f.checkTab(batch); guard != "" {
+			if stopCode == "" {
+				stopCode = guard
+			}
+		}
+		if stopCode == "" {
+			stopCode = f.run(ctx)
+		}
+		if f.takenOver {
+			takenOver, closeTab = true, false
+		}
+		batch = f.batch
+		meta["follow"] = map[string]any{"attempts": f.attempts, "verified": f.verified}
+	}
+	meta["ledger"] = map[string]any{"id": book.ID, "entries": batch.Stats.Entries, "bodies": batch.Stats.Bodies, "body_bytes": batch.Stats.BodyBytes, "skipped": batch.Stats.SkippedByReason}
 	if stopCode != "" {
 		meta["stop"] = stopCode
 	}
 	result := coreTabResult(tab)
 	result.Browser, result.Profile = browser.Name, browser.Profile
-	if !closeTab {
+	if !closeTab && options.Follow {
+		if !takenOver && stopCode != "" && stopCode != "cooldown" && stopCode != "rate_limited" {
+			result.Next = coreNext("records", tab.Handle)
+		}
+	} else if !closeTab {
 		result.Next = coreNext("page", tab.Handle)
 	}
 	return emitRecords(command, result, thread, meta, options.Max, started)
@@ -308,7 +392,8 @@ func recordsLedgerInput(entry ledger.Entry, body []byte, sha string) recordsInpu
 	if !entry.Request.PostData.Redacted {
 		post = entry.Request.PostData.Value
 	}
-	return recordsInput{body: body, url: entry.URL, mime: mime, source: records.Source{RequestID: entry.RequestID, SHA256: sha}, requestBody: post, requestURL: entry.URL}
+	requestType, _ := entry.Header("content-type")
+	return recordsInput{body: body, url: entry.URL, mime: mime, source: records.Source{RequestID: entry.RequestID, SHA256: sha}, requestBody: post, requestURL: entry.URL, requestType: requestType.Value}
 }
 
 // recordsNavigationStop classifies main-frame navigations the site policy names

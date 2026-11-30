@@ -45,12 +45,15 @@ class ClientTests(unittest.TestCase):
             self.assertNotIn("fake-secret", str(error.exception))
 
     def test_errors_preserve_machine_code_and_next(self):
-        payload = {"error": {"code": "ambiguous_target", "message": "choose a handle", "next": "rep tabs"}}
+        payload = {"error": {"code": "ambiguous_target", "message": "choose a handle", "next": "rep tabs",
+                             "retry": "needs-agent", "candidates": ["t2", "t3"]}}
         with mock.patch("repclient.subprocess.run", return_value=SimpleNamespace(returncode=1, stdout=json.dumps(payload))):
             with self.assertRaises(RepError) as error:
                 Client().call("tabs")
             self.assertEqual(error.exception.code, "ambiguous_target")
             self.assertEqual(error.exception.next, "rep tabs")
+            self.assertEqual(error.exception.retry, "needs-agent")
+            self.assertEqual(error.exception.candidates, ("t2", "t3"))
 
     def test_eval_decode_never_treats_exception_as_success(self):
         with self.assertRaises(RepError) as error:

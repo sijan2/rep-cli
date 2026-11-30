@@ -113,6 +113,30 @@ const wireJSON=value=>JSON.stringify(value).replace(/[\u2028\u2029]/g,c=>({'\u20
   } while(cursor);
   assert.equal(offset,40);assert.equal(seen.size,40);assert.equal(first.coverage.controls_limited_by_bytes,true);
 
+  // Exercise the CLI's readable mode and durable offsets, not renderer cursors.
+  // Every link alone is larger than the old 2 KB control budget.
+  const article='Paper \u{1f4da} '.repeat(1200);
+  global.repReadContent=async()=>({...await read(),text:article});
+  let text='',controlOffset=0,readPages=0;
+  do {
+    const textOffset=Buffer.byteLength(text);
+    const r=await fast({owner:'read-paper',operation:'page',readable:true,max_text:8000,limit:40,text_offset:textOffset,control_offset:controlOffset});
+    assert.equal(r.status,'ready');
+    assert.ok(r.controls.length>0,'a long source URL must not strand its control or cursor');
+    assert.equal(r.coverage.returned_control_bytes,Buffer.byteLength(wireJSON(r.controls)));
+    assert.ok(Buffer.byteLength(r.text)+r.coverage.returned_control_bytes<=10000,'retain the combined slice budget');
+    for (const control of r.controls) {
+      assert.ok(control.url.startsWith('https://example.test/'+controlOffset+'?'));
+      controlOffset++;
+    }
+    text+=r.text;
+    readPages++;
+    if (!r.coverage.remaining_text_bytes && !r.coverage.remaining_controls) break;
+    assert.ok(readPages<40,'unused text space should carry more than one long link per continuation');
+  } while(true);
+  assert.equal(text,article,'borrowing text bytes must not break UTF-8 or skip content');
+  assert.equal(controlOffset,40);
+
   const draft=Object.assign(anchor(41),{tagName:'INPUT',type:'text',value:'unsubmitted draft'});
   controls=[anchor(40),draft];allNodes=controls;
   const sliced=await fast({owner:'protected-input',operation:'page',max_text:4096,limit:1});

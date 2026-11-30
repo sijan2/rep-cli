@@ -46,7 +46,10 @@ func newCoreEvalCommand() *cobra.Command {
 	var capture bool
 	var timeout time.Duration
 	command := &cobra.Command{Use: "eval JS|@FILE|@- [TAB]", Short: "Evaluate JavaScript", Args: cobra.RangeArgs(1, 2)}
-	command.Long = "Awaits promises and supports scripts from files or stdin. Use an explicit tab in shared agent sessions. --out saves the raw JSON result, including credential fields, to a new file; stdout returns its path and digest. For HttpOnly cookies use rep cookies."
+	command.Long = `Awaits promises and supports scripts from files or stdin. Use an explicit tab in shared agent sessions.
+--out saves the raw JSON result, including credential fields, to a new file; stdout returns its path and digest.
+A thrown error or rejected promise is not exported. Inspect the page before acting again: the script may have changed it.
+For HttpOnly cookies use rep cookies.`
 	command.Example = "  rep eval 'document.title' t3\n  rep eval @script.js t3 --capture\n  rep eval 'Object.fromEntries(Object.entries(localStorage))' t3 --out storage.json"
 	command.Flags().DurationVar(&timeout, "timeout", 30*time.Second, "Execution deadline (1s–5m)")
 	command.Flags().BoolVar(&capture, "capture", false, "Record traffic triggered by the script")
@@ -233,16 +236,21 @@ func coreEvaluate(command *cobra.Command, args []string, timeout time.Duration, 
 				ID      string `json:"objectId"`
 				Subtype string `json:"subtype"`
 			} `json:"result"`
+			Exception json.RawMessage `json:"exceptionDetails"`
 		}
 		_ = json.Unmarshal(wire, &initial)
-		if initial.Result.ID != "" {
-			objectID := initial.Result.ID
+		objectID := initial.Result.ID
+		if objectID != "" {
 			defer func() {
 				cleanup, done := context.WithTimeout(context.Background(), time.Second)
 				defer done()
 				var ignored any
 				_ = session.Inspect(cleanup, "", "Runtime.releaseObject", map[string]any{"objectId": objectID}, &ignored)
 			}()
+		}
+		// A thrown Error also has an objectId. Reading it back as a value
+		// would replace the original exceptionDetails with a successful reply.
+		if objectID != "" && len(initial.Exception) == 0 {
 			method := "Runtime.callFunctionOn"
 			params := map[string]any{"objectId": objectID, "functionDeclaration": "function(){return this}", "returnByValue": true, "awaitPromise": true, "userGesture": true}
 			if initial.Result.Subtype == "promise" {
@@ -275,7 +283,8 @@ func coreEvaluate(command *cobra.Command, args []string, timeout time.Duration, 
 		}
 		if len(response.Exception) > 0 {
 			outcome = "exception"
-			result.Error = &coreError{Code: "evaluation_exception", Message: "page evaluation threw an exception", Next: coreNext("page", tab.Handle), Retry: "do-not-retry"}
+			result.Complete = boolPointer(false)
+			result.Error = &coreError{Code: "evaluation_exception", Message: "page evaluation threw an exception; it may already have changed the page", Next: coreNext("page", tab.Handle), Retry: "do-not-retry"}
 			result.Untrusted = map[string]any{"url": tab.URL, "exception": decodeObject(response.Exception)}
 			if err = emitCore(command, result); err != nil {
 				return err

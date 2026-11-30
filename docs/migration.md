@@ -29,6 +29,8 @@ The core uses verb-first commands and one optional post-verb `--task`. Root help
 | Owned protocol call | `rep cdp METHOD JSON t3` |
 | Export an original protocol result | `rep cdp METHOD JSON t3 --out ./protocol.json` |
 
+Thread reads have two modes: `rep records TARGET` decodes retained responses without input; `rep records follow URL|TAB` advances supported reply controls in an owned tab and checks the resulting network evidence.
+
 Formatting flags disappear: machine stdout is already one plain JSON object. Scope, browser, tab and byte-budget ceremony is replaced by ambient context, explicit returned handles and durable cursors. A task override follows the verb. Normal output fingerprints credential fields; explicit body/eval/cdp exports and cookie exports preserve original values in a new private file. Eval enables await/user-gesture/REPL semantics. Reads state completeness; actions return deltas and distinguish verified from unobserved effects.
 
 Packet/native capture, media/watch, Android/IG, research engines/probes/audits, Jev configuration and deep frame/vision work live under `rep lab` in the one rep binary. Use `rep lab --help` for its specialized grammar and `rep lab COMMAND --help` for each tool's full flags. Core retains reference and guarded CDP. Automatic attach/detach, journaling and first-party marking have no agent ceremony. Legacy credential-dump helpers are replaced by visible, tab-scoped cookie operations and explicit original-value exports. Stored principals, chat shortcuts, describe and agent-prompt remain retired.

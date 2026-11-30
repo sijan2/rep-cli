@@ -77,7 +77,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60'><rect width='100' height='60' fill='#405ac2'/></svg>", "image/svg+xml")
         if path == "/document/d/fixture/export":
             return self.reply(DOCUMENT, "text/plain")
+        if path == "/long-export":
+            return self.reply("Original document evidence. " * 1200, "text/plain")
         pages = {
+            "/snapshot": "<main><h1>Export fixture</h1></main><link rel='alternate' type='text/plain' href='/long-export'>",
+            "/headings": "<article><h1>Overview</h1><pre># Example only</pre><h2>Method</h2><p>First</p><h2>Method</h2><p>Second</p></article>",
             "/article": ARTICLE,
             "/long": "<article><h1>Persistent cursor fixture</h1>" + "".join("<p>Paragraph {0}: " .format(i) + "Evidence remains readable after the renderer expires. " * 10 + "</p>" for i in range(90)) + "</article>",
             "/form": """<main><h1>Search fixture</h1><form onsubmit="event.preventDefault(); document.querySelector('[role=status]').textContent='Saved: '+this.query.value;">
@@ -109,6 +113,10 @@ class Handler(BaseHTTPRequestHandler):
         }
         if path.startswith("/sweep/"):
             pages[path] = "<main><h1>Responsive fixture {}</h1><p>Viewport evidence</p></main>".format(path.rsplit("/", 1)[-1])
+        if path == "/source-index":
+            links = ["<a href='/paper?source={}&amp;q={}'>Source {:02d}</a>".format(
+                i, "x" * (2200 if i == 63 else 220), i) for i in range(64)]
+            pages[path] = "<article><h1>Paper index</h1></article><nav>" + " ".join(links) + "</nav>"
         if path not in pages:
             return self.reply("not found", status=404)
         headers = {"Set-Cookie": "fixture-session=fake-cookie; HttpOnly; SameSite=Lax"} if path == "/download" else None

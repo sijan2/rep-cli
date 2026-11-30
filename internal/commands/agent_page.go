@@ -12,13 +12,14 @@ import (
 	"github.com/repplus/rep-cli/internal/agentstate"
 	"github.com/repplus/rep-cli/internal/bridge"
 	"github.com/repplus/rep-cli/internal/browserfast"
+	"github.com/repplus/rep-cli/internal/output"
 	"github.com/repplus/rep-cli/internal/scope"
 	"github.com/spf13/cobra"
 )
 
 type corePageOptions struct {
-	Section, Find, Viewport, Selector string
-	Reload, Capture, Reference        bool
+	Section, Find, Viewport, Selector    string
+	Reload, Capture, Reference, TextOnly bool
 }
 
 func newCorePageCommand() *cobra.Command {
@@ -26,7 +27,10 @@ func newCorePageCommand() *cobra.Command {
 	command := &cobra.Command{Use: "page [TAB] [URL|/path|p_CURSOR]", Short: "Read or navigate", Args: cobra.MaximumNArgs(2)}
 	command.Long = `Open a URL, follow a relative path in a tab, or refresh an observation with a tab handle.
 With --capture on an existing tab, the page reloads to record its traffic. Read
-complete and page_state; run a returned next verbatim to continue loading or paging.`
+complete and page_state; run a returned next verbatim to continue loading or paging.
+While paging, meta.pagination distinguishes remaining text bytes from remaining
+controls. A link marked url_truncated is a preview; use its ref to follow it.
+For prose without controls or control-only pages, use rep page text.`
 	command.Example = `  rep page https://example.com/ --capture
   rep page t1 --section "Results"
   rep page t1 --find "role:button Load more"
@@ -36,13 +40,25 @@ complete and page_state; run a returned next verbatim to continue loading or pag
 	command.Flags().BoolVar(&options.Reload, "reload", false, "Reload before reading")
 	command.Flags().StringVar(&options.Viewport, "viewport", "", "Sticky desktop, mobile, or WIDTHxHEIGHT")
 	command.Flags().BoolVar(&options.Capture, "capture", false, "Record traffic during this read or navigation")
-	command.RunE = func(cmd *cobra.Command, args []string) error {
-		if err := corePage(cmd, args, options); err != nil {
+	command.RunE = pageRunner(&options)
+	text := &cobra.Command{Use: "text [TAB] [URL|/path|p_CURSOR]", Short: "Read article or document text without paging through controls",
+		Long: `Use for articles, papers and document exports. Completeness covers the extracted text, not interactive controls.
+Text continuations read the same snapshot without requesting the source again. If it expires or the document changes, start a fresh read rather than joining different documents.`,
+		Example: "  rep page text t1\n  rep page text t1 --section Method", Args: cobra.MaximumNArgs(2)}
+	textOptions := corePageOptions{TextOnly: true}
+	text.Flags().StringVar(&textOptions.Section, "section", "", "Read one heading section")
+	text.RunE = pageRunner(&textOptions)
+	command.AddCommand(text)
+	return command
+}
+
+func pageRunner(options *corePageOptions) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		if err := corePage(cmd, args, *options); err != nil {
 			return coreFailure(cmd, err)
 		}
 		return nil
 	}
-	return command
 }
 func corePage(command *cobra.Command, args []string, options corePageOptions) error {
 	if options.Viewport != "" {
@@ -65,16 +81,23 @@ func corePage(command *cobra.Command, args []string, options corePageOptions) er
 			}
 			target = arg
 		case agentstate.CursorPattern.MatchString(arg):
-			if cursor != nil || rawURL != "" {
-				return coreArgument("a cursor cannot navigate")
+			if len(args) != 1 || options.Section != "" || options.Find != "" || options.Viewport != "" || options.Reload || options.Capture || options.Selector != "" {
+				return coreArgument("use the returned cursor command without another target or read options")
 			}
 			value, lookupErr := store.Cursor(arg)
 			if lookupErr != nil {
 				return lookupErr
 			}
 			cursor = &value
-			if target != "" && target != value.Tab {
-				return coreArgument("cursor belongs to another tab")
+			if cursor.Owner != selected.Identity() {
+				return agentstate.Failure("owned_by_other_task", "cursor belongs to another task", coreNext("scope"))
+			}
+			switch {
+			case options.Reference && (value.Kind == "reference-legacy" || value.Kind == "reference-sections" || value.Kind == "reference-loading"):
+			case options.TextOnly && (value.Kind == "text" || value.Kind == "text-loading"):
+			case !options.Reference && !options.TextOnly && (value.Kind == "page" || value.Kind == "loading"):
+			default:
+				return coreArgument("cursor belongs to a different read mode; use its returned command")
 			}
 			target = value.Tab
 		case coreHTTPURL(arg) || strings.HasPrefix(arg, "/"):
@@ -198,7 +221,7 @@ func corePage(command *cobra.Command, args []string, options corePageOptions) er
 	return coreReadPage(ctx, command, store, tab, lease, session, cursor, options)
 }
 func coreReadPage(ctx context.Context, command *cobra.Command, store *agentstate.Store, tab *agentstate.Tab, lease string, session *browserfast.Session, cursor *agentstate.Cursor, options corePageOptions) error {
-	spec := browserfast.Spec{Operation: "page", Readable: true, Section: options.Section, Find: options.Find, MaxText: 8000, Limit: 40, WaitMS: 4000, ReadMS: 4000}
+	spec := browserfast.Spec{Operation: "page", Readable: true, TextOnly: options.TextOnly, Section: options.Section, Find: options.Find, MaxText: 8000, Limit: 40, WaitMS: 4000, ReadMS: 4000}
 	if cursor != nil {
 		spec.Section, spec.Find = cursor.Section, cursor.Find
 		options.Section, options.Find = cursor.Section, cursor.Find
@@ -207,7 +230,13 @@ func coreReadPage(ctx context.Context, command *cobra.Command, store *agentstate
 		if cursor.Budget > 0 {
 			spec.MaxText = cursor.Budget
 		}
-		if cursor.Kind == "loading" {
+		if cursor.Kind == "text" {
+			if cursor.Snapshot == "" {
+				return agentstate.Failure("page_cursor_expired", "text snapshot unavailable; start a fresh text read", coreNext("page", "text", tab.Handle))
+			}
+			spec.Cursor = cursor.Snapshot
+		}
+		if cursor.Kind == "loading" || cursor.Kind == "text-loading" {
 			spec.WaitMS = 7000
 			spec.ReadMS = 7000
 		}
@@ -217,6 +246,24 @@ func coreReadPage(ctx context.Context, command *cobra.Command, store *agentstate
 		return err
 	}
 	if observed.Status == "failed" {
+		if observed.Code == "section_not_found" || observed.Code == "section_ambiguous" {
+			readArgs := []string{tab.Handle}
+			if options.TextOnly {
+				readArgs = append([]string{"text"}, readArgs...)
+			}
+			result := coreTabResult(tab)
+			result.Complete = boolPointer(false)
+			result.Error = &coreError{Code: observed.Code, Message: "section did not identify one heading; inspect the observed headings or read the whole page", Next: coreNext("page", readArgs...), Retry: "needs-agent"}
+			result.Untrusted = map[string]any{"headings": observed.Headings}
+			result.Meta = map[string]any{"heading_count": observed.HeadingCount}
+			if err := emitCore(command, result); err != nil {
+				return err
+			}
+			return output.MarkReported(output.NewAgentError(observed.Code, command.CommandPath(), result.Error.Message))
+		}
+		if options.TextOnly {
+			return agentstate.Failure(observed.Code, "text observation unavailable; start a fresh text read", coreNext("page", "text", tab.Handle))
+		}
 		return agentstate.Failure(observed.Code, "page observation failed", coreNext("page", tab.Handle))
 	}
 	return projectCorePage(command, store, tab, lease, observed, cursor, options)
@@ -250,6 +297,9 @@ func buildCorePage(store *agentstate.Store, tab *agentstate.Tab, lease string, o
 		}
 		if control.URL != "" {
 			item["url"] = control.URL
+			if control.URLTruncated {
+				item["url_truncated"] = true
+			}
 		}
 		controls[i] = item
 	}
@@ -271,28 +321,41 @@ func buildCorePage(store *agentstate.Store, tab *agentstate.Tab, lease string, o
 	result := coreTabResult(tab)
 	result.Status = observed.Status
 	result.PageState = map[string]any{"kind": fastPageStateKind(&observed)}
+	meta := map[string]any{}
 	kind := fastPageStateKind(&observed)
 	complete := observed.Status == "ready" && kind == "content" && coverage.Remaining == 0 && coverage.RemainingControls == 0
 	result.Complete = boolPointer(complete)
 	if cursor != nil {
 		result.ContentChanged = cursor.Digest != observed.ContentHash || cursor.URL != observed.URL
 	}
+	pageKind, loadingKind := "page", "loading"
+	pageArgs := []string{}
+	if options.TextOnly {
+		pageKind, loadingKind = "text", "text-loading"
+		pageArgs = []string{"text"}
+		meta["view"] = "text"
+	}
 	if observed.Status == "loading" {
-		if cursor != nil && cursor.Kind == "loading" {
+		if cursor != nil && cursor.Kind == loadingKind {
 			result.Next = coreNext("shot", tab.Handle)
 		} else {
-			id, e := store.SaveCursor(agentstate.Cursor{Tab: tab.Handle, Owner: tab.Owner, Kind: "loading", URL: observed.URL, Digest: observed.ContentHash, Budget: 8000})
+			id, e := store.SaveCursor(agentstate.Cursor{Tab: tab.Handle, Owner: tab.Owner, Kind: loadingKind, URL: observed.URL, Digest: observed.ContentHash, Budget: 8000, Section: options.Section, Find: options.Find})
 			if e != nil {
 				return coreResult{}, e
 			}
-			result.Next = coreNext("page", id)
+			result.Next = coreNext("page", append(pageArgs, id)...)
 		}
 	} else if coverage.Remaining > 0 || coverage.RemainingControls > 0 {
-		id, e := store.SaveCursor(agentstate.Cursor{Tab: tab.Handle, Owner: tab.Owner, Kind: "page", URL: observed.URL, Digest: observed.ContentHash, Offset: coverage.Offset + len(observed.Text), Controls: coverage.Controls + len(controls), Budget: 8000, Section: options.Section, Find: options.Find})
+		meta["pagination"] = map[string]int{"remaining_text_bytes": coverage.Remaining, "remaining_controls": coverage.RemainingControls}
+		c := agentstate.Cursor{Tab: tab.Handle, Owner: tab.Owner, Kind: pageKind, URL: observed.URL, Digest: observed.ContentHash, Offset: coverage.Offset + len(observed.Text), Controls: coverage.Controls + len(controls), Budget: 8000, Section: options.Section, Find: options.Find}
+		if options.TextOnly {
+			c.Snapshot = observed.NextCursor
+		}
+		id, e := store.SaveCursor(c)
 		if e != nil {
 			return coreResult{}, e
 		}
-		result.Next = coreNext("page", id)
+		result.Next = coreNext("page", append(pageArgs, id)...)
 	} else if kind != "content" {
 		result.Next = coreNext("shot", tab.Handle)
 	}
@@ -317,8 +380,11 @@ func buildCorePage(store *agentstate.Store, tab *agentstate.Tab, lease string, o
 				result.Untrusted.(map[string]any)["source_url"] = u
 				delete(content, "source_url")
 			}
-			result.Meta = map[string]any{"content": content}
+			meta["content"] = content
 		}
+	}
+	if len(meta) > 0 {
+		result.Meta = meta
 	}
 	if coverage.Remaining > 0 {
 		headings := []string{}

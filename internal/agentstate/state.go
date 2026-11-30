@@ -73,6 +73,8 @@ type Tab struct {
 	// Ledger names the extension's per-tab network ledger opened for records
 	// reads, so a later read of the same tab can resume it.
 	Ledger string `json:"ledger,omitempty"`
+	// Unconfirmed records input is not repeated, even by a later invocation.
+	FollowPending string `json:"follow_pending,omitempty"`
 }
 
 func (t *Tab) Busy(now time.Time) bool { return t.Lease != nil && t.Lease.Until.After(now) }
@@ -84,6 +86,7 @@ type Cursor struct {
 	Kind     string    `json:"kind"`
 	URL      string    `json:"url,omitempty"`
 	Digest   string    `json:"digest,omitempty"`
+	Snapshot string    `json:"snapshot,omitempty"`
 	Offset   int       `json:"offset"`
 	Controls int       `json:"controls"`
 	Budget   int       `json:"budget"`
@@ -409,7 +412,11 @@ func (s *Store) Reserve(browser Browser, owner, session, explicit string, pinned
 				// A derived session cannot distinguish its same-session siblings. Reuse and
 				// other implicit writes require a pin or a handle, even with one tab.
 				if navigate && !pinned && strings.HasPrefix(session, "agent-") && len(candidates) > 0 {
-					return Failure("ambiguous_target", "address a tab before navigating a shared derived task", "rep tabs")
+					e := Failure("ambiguous_target", "choose an owned tab, then run rep page TAB URL; no navigation was sent", "rep tabs")
+					for _, t := range candidates {
+						e.Candidates = append(e.Candidates, t.Handle)
+					}
+					return e
 				}
 				recent := []*Tab{}
 				for _, tab := range candidates {
