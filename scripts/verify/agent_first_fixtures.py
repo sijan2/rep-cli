@@ -53,6 +53,14 @@ class Handler(BaseHTTPRequestHandler):
         path = url.path
         with self.server.guard:
             self.server.counts[path] = self.server.counts.get(path, 0) + 1
+        if path == "/no-document":
+            return self.reply(b"", status=204)
+        if path == "/redirect":
+            return self.reply(b"", status=302, headers={"Location": "/article"})
+        if path == "/blocked":
+            return self.reply("<main><h1>You've been blocked by network security.</h1><a href='/ticket'>File a ticket</a></main>", status=403)
+        if path == "/limited":
+            return self.reply("<main>Try later.</main>", status=429)
         if path == "/api/items":
             with self.server.guard:
                 self.server.active += 1
@@ -80,6 +88,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/long-export":
             return self.reply("Original document evidence. " * 1200, "text/plain")
         pages = {
+            "/guest": "<main><h1>Library</h1><a href='/sign-in'>Sign in</a><form action='/rows'><label>Search<input type=search name=q></label></form></main>",
+            "/sign-in": "<title>Sign in to your account</title><main><h1>Sign in</h1><input autocomplete=username></main>",
             "/snapshot": "<main><h1>Export fixture</h1></main><link rel='alternate' type='text/plain' href='/long-export'>",
             "/headings": "<article><h1>Overview</h1><pre># Example only</pre><h2>Method</h2><p>First</p><h2>Method</h2><p>Second</p></article>",
             "/article": ARTICLE,

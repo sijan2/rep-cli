@@ -125,7 +125,8 @@ async function repFast(spec) {
     const textChars=(main?.innerText || '').trim().length;
     const loadingIndicators=mainLoadingIndicators(main);
     const controls=query('input,textarea,select,button,a[href],[role="button"],[role="tab"],[role="menuitem"]').filter(visible).length;
-    const dialogs=query('[role="dialog"],[role="alertdialog"],dialog[open]').filter(visible).length;
+    const dialogNodes=query('[role="dialog"],[role="alertdialog"],dialog[open]').filter(visible);
+    const dialogs=dialogNodes.length;
     const password=query('input[type="password"]').filter(visible).length;
     // Protection must describe the whole page, before find/section filtering
     // and control pagination. Only a boolean crosses the renderer boundary.
@@ -134,27 +135,35 @@ async function repFast(spec) {
         el.type==='checkbox' || el.type==='radio' ? !!el.checked : !!el.value));
     const title=(document.title || '').toLowerCase();
     const body=((document.body?.innerText) || '').slice(0,4000).toLowerCase();
+    const heading=norm(query('h1,[role="heading"][aria-level="1"]').find(visible)?.innerText).toLowerCase();
+    const navStatus=entries('navigation')[0]?.responseStatus || 0;
     const hints=[];
     if (password) hints.push('password_field');
-    if (/\b(sign in|log in|login|create an account|sign up to continue)\b/.test(body) && textChars<1500) hints.push('login_text');
-    if (dialogs && /\b(cookie|consent|accept all|privacy choices)\b/.test(body)) hints.push('consent_text');
-    if (/just a moment|attention required|verify you are human|are you a robot|checking your browser|captcha|access denied/.test(title+' '+body.slice(0,800))) hints.push('challenge_text');
+    const authHeading=/^(?:sign[- ]in|log[- ]in|login)(?:$|\s+to\b|[ |:.-])|^(?:.{1,40} )?(?:account|netid) sign[- ]in$/;
+    if (authHeading.test(title) || authHeading.test(heading) ||
+        /^(?:please |you (?:must|need to) )?(?:sign in|log in) to (?:continue|view|access)\b/.test(body.trim()) ||
+        (navStatus===401 && /\b(?:sign in|log in|authentication required)\b/.test(body))) hints.push('login_prompt');
+    if (dialogNodes.some(el=>/\b(cookie|consent|accept all|privacy choices)\b/i.test(el.innerText || ''))) hints.push('consent_text');
+    const challenge=/^(?:just a moment|attention required|verify (?:that )?you are human|prove your humanity|are you a robot|checking your browser|access denied|(?:you(?:'ve| have) been )?blocked by network security)\b/;
+    if (challenge.test(title) || challenge.test(heading) || challenge.test(body.trim()) ||
+        ((navStatus===403 || textChars<1500) && /you(?:'ve| have) been blocked by network security|our systems have detected unusual traffic from your computer network/.test(body)))
+      hints.push('challenge_text');
     if (query('iframe[src*="captcha"],iframe[src*="challenges.cloudflare"],iframe[src*="recaptcha"],iframe[src*="hcaptcha"],iframe[src*="arkoselabs"]').some(visible)) hints.push('captcha_frame');
-    if (/\b(too many requests|rate limit|rate-limited)\b/.test(body)) hints.push('rate_limit_text');
-    if (/^(404|403|500|error)\b|page not found|something went wrong|this page isn.?t working/.test(title) || /page not found|something went wrong|this page isn.?t working/.test(body.slice(0,600))) hints.push('error_text');
+    if (navStatus===429 || /^(?:too many requests|rate limit(?: exceeded)?|rate-limited)\b/.test(heading || body.trim())) hints.push('rate_limit_text');
+    if (navStatus>=400 || /^(404|403|500|error)\b|page not found|something went wrong|this page isn.?t working/.test(title) || /page not found|something went wrong|this page isn.?t working/.test(body.slice(0,600))) hints.push('error_text');
     // Small headings can precede the content while a main-region spinner is
     // active. A pagination spinner beneath substantial content is not a shell.
     const busy=document.readyState==='loading' || ((loadingIndicators>0 || after>before && mutations>0) && textChars<200);
     const kind=hints.includes('captcha_frame') || hints.includes('challenge_text') ? 'challenge'
-      : hints.includes('password_field') || (hints.includes('login_text') && controls<=12) ? 'login'
-      : dialogs && hints.includes('consent_text') ? 'consent'
       : hints.includes('rate_limit_text') ? 'rate_limited'
+      : hints.includes('password_field') || hints.includes('login_prompt') ? 'login'
+      : dialogs && hints.includes('consent_text') ? 'consent'
       : hints.includes('error_text') ? 'error'
       // Zero readable text is never a settled empty state: real empty states say
       // so ("No results"). A shell with navigation but no text is still loading.
       : busy || textChars===0 ? 'loading'
       : 'content';
-    return {kind, hints, ready_state:document.readyState, text_chars:textChars, loading_indicators:loadingIndicators, visible_controls:controls, dialogs, has_input:hasInput, password_fields:password,
+    return {kind, hints, response_status:navStatus, ready_state:document.readyState, text_chars:textChars, loading_indicators:loadingIndicators, visible_controls:controls, dialogs, has_input:hasInput, password_fields:password,
       new_resources_in_window:after-before, mutations_in_window:mutations, window_ms:windowMs, basis:'in_page_signals'};
   };
   const stateKey = Symbol.for('rep.fast.v1');
@@ -270,21 +279,19 @@ async function repFast(spec) {
       let page, controlOffset=Math.max(0,spec.control_offset || 0), textOffset=Math.max(0,spec.text_offset || 0);
       if(spec.cursor) {
         const slice=owner.pages.get(spec.cursor);
-        if(!slice || Date.now()-slice.page.at>120000) fail('page_cursor_expired');
+        if(!slice || ((spec.text_only || !spec.readable) && Date.now()-slice.page.at>120000)) fail('page_cursor_expired');
         ({page,controlOffset,textOffset}=slice);
-        if(!sameDocument(page.url,location.href)) fail('page_snapshot_stale');
-        if(spec.text_only) {
-          if(page.url!==location.href || !page.textOnly) fail('page_snapshot_stale');
-          const current=await stateSignals(0);
-          if(current.kind!==page.pageKind) fail('page_snapshot_stale');
-          physics={page_state:current};
-        }
+        if(page.url!==location.href || page.textOnly!==!!spec.text_only) fail('page_snapshot_stale');
+        const current=await stateSignals(0);
+        if(current.kind!==page.signalKind) fail('page_snapshot_stale');
+        physics={page_state:{...current,kind:page.pageKind}};
       } else {
         // Measure before taking the text/control snapshot: hydration during the
         // measurement must not leave us returning an older, empty snapshot.
         const main=query('main,[role="main"]').filter(visible)[0] || document.body;
         const settledLooking=document.readyState==='complete' && (main?.innerText || '').trim().length>0;
         const pageState=await stateSignals(settledLooking ? 0 : 150);
+        const signalKind=pageState.kind;
         physics={stack:fingerprint(),data_requests:dataRequests(),page_state:pageState};
         let all=spec.text_only ? [] : query('input:not([type=hidden]),textarea,select,button,a[href],summary,[role="button"],[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],[role="option"],[role="checkbox"],[role="radio"],[role="tab"],[role="combobox"],[contenteditable="true"]').filter(visible);
         const overlays=query('[role="dialog"],[role="alertdialog"],[role="menu"]').filter(visible), overlay=overlays.at(-1);
@@ -327,7 +334,7 @@ async function repFast(spec) {
         const contentMeta=documentContent ? {...documentContent} : null;
         if(contentMeta) {delete contentMeta.text; if(!spec.readable && contentMeta.format!=='text') delete contentMeta.headings; delete contentMeta.links;}
         page={url:location.href,title:document.title,at:Date.now(),status:awaitingChatUI || pageState.kind==='loading'?'loading':'ready',body:new TextEncoder().encode(body),
-          content:contentMeta,textOnly:!!spec.text_only,pageKind:pageState.kind,
+          content:contentMeta,textOnly:!!spec.text_only,pageKind:pageState.kind,signalKind,
           bindings:all.map(el=>({...binding(el),enabled:enabled(el),...(el.matches('input,textarea,select') && el.type!=='password' ? {has_value:!!el.value} : {})})),
           coverage:{scope:'top_document_and_open_shadow_roots',controls:all.length,offscreen_controls:all.filter(el=>!inViewport(el)).length,iframes:query('iframe').length,
             text_source:documentContent?documentContent.source:overlay?'dialog_or_menu':chatSupported() && composer?'rendered_chat_messages':mains.length===1?'main':'body',omitted_messages:Math.max(0,transcript.length-12),

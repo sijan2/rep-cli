@@ -49,6 +49,9 @@ func coreReadReference(ctx context.Context, command *cobra.Command, store *agent
 	}
 	observed, err := session.Eval(ctx, browserfast.Spec{Operation: "reference", Selector: selector, MaxText: 10000, Limit: 40, WaitMS: 6000, ReadMS: 6000})
 	if err != nil {
+		if options.navigation != nil {
+			return pageNavigationFailure(command, tab, "observation_unavailable", err)
+		}
 		return err
 	}
 	if observed.Status == "failed" {
@@ -58,6 +61,12 @@ func coreReadReference(ctx context.Context, command *cobra.Command, store *agent
 		Data string `json:"data"`
 	}
 	if err := session.Inspect(ctx, "", "Page.captureScreenshot", map[string]any{"format": "jpeg", "quality": 80, "captureBeyondViewport": false}, &screenshot); err != nil {
+		if options.navigation != nil {
+			return pageNavigationFailure(command, tab, "observation_unavailable", err)
+		}
+		return err
+	}
+	if err := options.navigation.verifyRead(ctx, command, tab, session, observed.URL); err != nil {
 		return err
 	}
 	image, err := base64.StdEncoding.DecodeString(screenshot.Data)

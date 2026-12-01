@@ -13,6 +13,7 @@ Choose the read for the evidence you need:
 
 - To read an article or document, use `rep page text URL`. Follow its text cursors to assemble one snapshot. If it expires, restart the read; do not splice snapshots.
 - To select a link, fill a form or inspect available actions, use `rep page URL`. A slice with no prose may still contain the ref you need. Stop once you have the evidence for the task; paginate to completion when claiming a full read.
+- Interactive page cursors continue the original control list, not a changing feed. On a stale snapshot restart the observation; do not join its slices to the new one. After a navigation error, use its read-only recovery command on the returned tab rather than resending the URL.
 - If a section lookup fails, inspect `untrusted.headings` before retrying. If navigation is ambiguous, choose the intended returned tab or inspect `rep tabs`. Do not choose a sibling's tab just because it is first.
 - If these instructions and the binary disagree, check `command -v rep`, root help, and (when listed) `rep guide TASK`. Read the matched command's usage. Do not infer support from the version string or invent an old spelling.
 

@@ -20,6 +20,7 @@ import (
 type corePageOptions struct {
 	Section, Find, Viewport, Selector    string
 	Reload, Capture, Reference, TextOnly bool
+	navigation                           *pageDocument
 }
 
 func newCorePageCommand() *cobra.Command {
@@ -28,8 +29,11 @@ func newCorePageCommand() *cobra.Command {
 	command.Long = `Open a URL, follow a relative path in a tab, or refresh an observation with a tab handle.
 With --capture on an existing tab, the page reloads to record its traffic. Read
 complete and page_state; run a returned next verbatim to continue loading or paging.
+Navigation verifies the committed document. If it cannot be observed, the error
+returns the owned tab and a read-only next; do not resend the navigation.
 While paging, meta.pagination distinguishes remaining text bytes from remaining
-controls. A link marked url_truncated is a preview; use its ref to follow it.
+controls in the original snapshot. If it goes stale, start a fresh observation.
+A link marked url_truncated is a preview; use its ref to follow it.
 For prose without controls or control-only pages, use rep page text.`
 	command.Example = `  rep page https://example.com/ --capture
   rep page t1 --section "Results"
@@ -203,15 +207,9 @@ func corePage(command *cobra.Command, args []string, options corePageOptions) er
 	if err := applyCoreViewport(ctx, store, tab, lease, session, options.Viewport); err != nil {
 		return err
 	}
-	if options.Reload {
-		var ignored any
-		if err := session.Inspect(ctx, "", "Page.reload", map[string]any{}, &ignored); err != nil {
-			return err
-		}
-	}
-	if rawURL != "" {
-		var ignored any
-		if err := session.Inspect(ctx, "", "Page.navigate", map[string]any{"url": rawURL}, &ignored); err != nil {
+	if rawURL != "" || options.Reload {
+		options.navigation, err = navigatePage(ctx, command, tab, session, rawURL)
+		if err != nil {
 			return err
 		}
 	}
@@ -230,9 +228,9 @@ func coreReadPage(ctx context.Context, command *cobra.Command, store *agentstate
 		if cursor.Budget > 0 {
 			spec.MaxText = cursor.Budget
 		}
-		if cursor.Kind == "text" {
+		if cursor.Kind == "text" || cursor.Kind == "page" {
 			if cursor.Snapshot == "" {
-				return agentstate.Failure("page_cursor_expired", "text snapshot unavailable; start a fresh text read", coreNext("page", "text", tab.Handle))
+				return pageSnapshotFailure(command, tab, options, "page_cursor_expired")
 			}
 			spec.Cursor = cursor.Snapshot
 		}
@@ -243,9 +241,18 @@ func coreReadPage(ctx context.Context, command *cobra.Command, store *agentstate
 	}
 	observed, err := session.Eval(ctx, spec)
 	if err != nil {
+		if options.navigation != nil {
+			return pageNavigationFailure(command, tab, "observation_unavailable", err)
+		}
+		return err
+	}
+	if err := options.navigation.verifyRead(ctx, command, tab, session, observed.URL); err != nil {
 		return err
 	}
 	if observed.Status == "failed" {
+		if observed.Code == "page_snapshot_stale" || observed.Code == "page_cursor_expired" {
+			return pageSnapshotFailure(command, tab, options, observed.Code)
+		}
 		if observed.Code == "section_not_found" || observed.Code == "section_ambiguous" {
 			readArgs := []string{tab.Handle}
 			if options.TextOnly {
@@ -267,6 +274,27 @@ func coreReadPage(ctx context.Context, command *cobra.Command, store *agentstate
 		return agentstate.Failure(observed.Code, "page observation failed", coreNext("page", tab.Handle))
 	}
 	return projectCorePage(command, store, tab, lease, observed, cursor, options)
+}
+
+func pageSnapshotFailure(cmd *cobra.Command, tab *agentstate.Tab, options corePageOptions, code string) error {
+	args := []string{}
+	if options.TextOnly {
+		args = append(args, "text")
+	}
+	args = append(args, tab.Handle)
+	if options.Section != "" {
+		args = append(args, "--section", options.Section)
+	}
+	if options.Find != "" {
+		args = append(args, "--find", options.Find)
+	}
+	result := coreTabResult(tab)
+	result.Complete = boolPointer(false)
+	result.Error = &coreError{Code: code, Message: "the original snapshot is unavailable or changed; start a fresh observation rather than joining slices", Next: coreNext("page", args...), Retry: "needs-agent"}
+	if err := emitCore(cmd, result); err != nil {
+		return err
+	}
+	return output.MarkReported(output.NewAgentError(code, cmd.CommandPath(), result.Error.Message))
 }
 func projectCorePage(command *cobra.Command, store *agentstate.Store, tab *agentstate.Tab, lease string, observed browserfast.Result, cursor *agentstate.Cursor, options corePageOptions) error {
 	result, err := buildCorePage(store, tab, lease, observed, cursor, options)
@@ -304,8 +332,9 @@ func buildCorePage(store *agentstate.Store, tab *agentstate.Tab, lease string, o
 		controls[i] = item
 	}
 	var protection struct {
-		HasInput *bool `json:"has_input"`
-		Dialogs  int   `json:"dialogs"`
+		HasInput   *bool `json:"has_input"`
+		Dialogs    int   `json:"dialogs"`
+		HTTPStatus int   `json:"response_status"`
 	}
 	_ = json.Unmarshal(observed.PageState, &protection)
 	if protection.HasInput != nil {
@@ -321,6 +350,9 @@ func buildCorePage(store *agentstate.Store, tab *agentstate.Tab, lease string, o
 	result := coreTabResult(tab)
 	result.Status = observed.Status
 	result.PageState = map[string]any{"kind": fastPageStateKind(&observed)}
+	if protection.HTTPStatus >= 100 && protection.HTTPStatus <= 599 {
+		result.PageState.(map[string]any)["http_status"] = protection.HTTPStatus
+	}
 	meta := map[string]any{}
 	kind := fastPageStateKind(&observed)
 	complete := observed.Status == "ready" && kind == "content" && coverage.Remaining == 0 && coverage.RemainingControls == 0
@@ -345,19 +377,17 @@ func buildCorePage(store *agentstate.Store, tab *agentstate.Tab, lease string, o
 			}
 			result.Next = coreNext("page", append(pageArgs, id)...)
 		}
+	} else if kind != "content" {
+		result.Next = coreNext("shot", tab.Handle)
 	} else if coverage.Remaining > 0 || coverage.RemainingControls > 0 {
 		meta["pagination"] = map[string]int{"remaining_text_bytes": coverage.Remaining, "remaining_controls": coverage.RemainingControls}
 		c := agentstate.Cursor{Tab: tab.Handle, Owner: tab.Owner, Kind: pageKind, URL: observed.URL, Digest: observed.ContentHash, Offset: coverage.Offset + len(observed.Text), Controls: coverage.Controls + len(controls), Budget: 8000, Section: options.Section, Find: options.Find}
-		if options.TextOnly {
-			c.Snapshot = observed.NextCursor
-		}
+		c.Snapshot = observed.NextCursor
 		id, e := store.SaveCursor(c)
 		if e != nil {
 			return coreResult{}, e
 		}
 		result.Next = coreNext("page", append(pageArgs, id)...)
-	} else if kind != "content" {
-		result.Next = coreNext("shot", tab.Handle)
 	}
 	if err := store.Change(tab.Handle, lease, func(stored *agentstate.Tab) error {
 		stored.URL = observed.URL

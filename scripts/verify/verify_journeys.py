@@ -109,6 +109,60 @@ def reading(runner, fixture):
             "prose_only_reads": 1, "export_reads": len(pieces), "export_requests": 1, "heading_recovery": True}
 
 
+def observation(runner, fixture):
+    page = runner.call("page", fixture.url + "/article")
+    tab = page["tab"]
+    count = fixture.counts.get("/no-document", 0)
+    for verb in ("page", "reference"):
+        args = (verb, tab, "/no-document") if verb == "page" else (verb, fixture.url + "/no-document")
+        failed = runner.call(*args, expected=1)
+        require(failed["tab"] == tab and failed["complete"] is False and "untrusted" not in failed and
+                failed["error"]["code"] == "navigation_failed" and failed["error"]["retry"] == "do-not-retry",
+                "a no-document navigation returned stale evidence or lost its tab")
+        check = shlex.split(failed["error"]["next"])
+        require(check[:3] == ["rep", "page", tab] and "--reload" not in check and "--capture" not in check,
+                "failed navigation recommended repeating it")
+        recovered = json.loads(runner.raw(check[1:]).stdout)
+        require(recovered["untrusted"]["url"] == fixture.url + "/article", "could not inspect the original tab")
+    require(fixture.counts["/no-document"] == count + 2, "recovery resent a navigation")
+    redirected = runner.call("page", tab, "/redirect")
+    require(redirected["untrusted"]["url"] == fixture.url + "/article", "redirect lost the committed result")
+    anchor = runner.call("page", tab, "/article#method")
+    require(anchor["untrusted"]["url"].endswith("/article#method"), "same-document navigation was rejected")
+    before = fixture.counts["/article"]
+    reloaded = runner.call("page", tab, "--reload")
+    require(reloaded["untrusted"]["url"] == anchor["untrusted"]["url"] and fixture.counts["/article"] == before + 1,
+            "reload was not observed exactly once")
+
+    original = runner.call("page", tab, "/source-index")
+    runner.call("eval", """(()=>{const a=document.createElement('a');a.href='/new';a.textContent='New';
+                         document.querySelector('nav').prepend(a);return true})()""", tab)
+    slices = follow(runner, original)
+    names = [c["name"] for part in slices for c in part["untrusted"]["controls"]]
+    require(sorted(names) == ["Source {:02d}".format(i) for i in range(64)],
+            "continuation mixed live and original controls")
+    original = runner.call("page", tab)
+    runner.call("eval", "document.querySelector('nav').replaceChildren()", tab)
+    stale = runner.raw(shlex.split(original["next"])[1:])
+    v = json.loads(stale.stdout)
+    require(stale.returncode == 1 and v["error"]["code"] == "page_snapshot_stale" and v["tab"] == tab and
+            v["complete"] is False, "removed controls were returned as actionable")
+
+    for path, kind in (("/blocked", "challenge"), ("/sign-in", "login"), ("/limited", "rate_limited")):
+        wall = runner.call("page", tab, path)
+        require(wall["page_state"]["kind"] == kind and not wall["complete"] and
+                shlex.split(wall["next"])[:3] == ["rep", "shot", tab], "misclassified " + path)
+    guest = runner.call("page", tab, "/guest")
+    require(guest["complete"] and guest["page_state"]["kind"] == "content", "optional sign-in blocked the guest")
+    search = next(c["ref"] for c in guest["untrusted"]["controls"] if c["role"] == "searchbox")
+    runner.call("do", search, "example", "--press", "Enter")
+    found = runner.call("page", tab)
+    require("Product 10" in found["untrusted"]["text"] and "/rows?q=example" in found["untrusted"]["url"],
+            "guest search did not reach results")
+    return {"no_document": True, "same_document": True, "redirect": True, "reload_once": True,
+            "stable_original_controls": len(names), "removed_ref_rejected": True, "walls": 3, "guest_search": True}
+
+
 def network(runner, fixture):
     page = runner.call("page", fixture.url + "/api", "--capture")
     follow(runner, page)
@@ -219,7 +273,7 @@ def main():
         try:
             runner.start()
             with serve() as fixture:
-                for name, scenario, needs_fixture in (("reading", reading, True), ("interaction", interaction, False),
+                for name, scenario, needs_fixture in (("reading", reading, True), ("observation", observation, True), ("interaction", interaction, False),
                     ("network", network, True), ("thread", thread, True), ("reference", reference, False),
                     ("screenshots", screenshots, True), ("lab", lab, False), ("writes", writes, True)):
                     report["scenarios"][name] = scenario(runner, fixture if needs_fixture else fixture.url)
